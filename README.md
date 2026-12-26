@@ -20,7 +20,8 @@ Pay-as-you-go providers such as OpenRouter are always available. `aiproxy` lets
 a client point at one endpoint and get *"use the subscription first, spill to
 OpenRouter on quota"* — without changing the client.
 
-- One static binary, one TOML file, one dependency (a TOML parser).
+- One binary (the release binaries are static), one TOML file, one dependency
+  (a TOML parser).
 - Streams responses, so SSE and long completions pass through unchanged.
 - Loopback-only by default; upstream API keys never appear in logs.
 - Built-in `/stats` (JSON) and `/metrics` (Prometheus) show who served what.
@@ -69,7 +70,7 @@ primary   = "big-model"
 The same request twice, then a model that has no route:
 
 ```console
-$ aiproxy -config demo.toml &
+$ PRIMARY_API_KEY=demo-key FALLBACK_API_KEY=demo-key aiproxy -config demo.toml &
 $ BODY='{"model":"vendor/big-model","provider":{"sort":"price"},"messages":[{"role":"user","content":"hi"}]}'
 $ curl -s http://127.0.0.1:8787/v1/chat/completions -d "$BODY"
 {"choices":[{"message":{"content":"hello from subscription","role":"assistant"}}],"model":"big-model"}
@@ -80,7 +81,8 @@ $ curl -s http://127.0.0.1:8787/v1/chat/completions -d '{"model":"other/model","
 ```
 
 The client did nothing special. The proxy log says what happened to the second
-request:
+request (the `matched=` field is on `main` only, after v0.3.0; v0.3.0 logs the
+same two lines without it):
 
 ```text
 time=2026-12-26T14:36:11.055Z level=WARN msg="primary quota reached; falling back" request_id=21d1e3b8f87a6dd6fc1b14402e7ae790 model=vendor/big-model upstream=subscription status=429 fallback=pay-as-you-go matched="status=429"
@@ -109,7 +111,7 @@ flowchart TD
     R -- yes --> P[primary]
     P -- 2xx --> S([stream the answer to the client])
     P -- quota status or pattern --> F
-    P -- cannot be reached --> F
+    P -- "cannot be reached<br>(if fallback_on_connection_error)" --> F
     P -- any other error --> E([pass the error to the client])
     F --> S
 ```
@@ -121,6 +123,13 @@ flowchart TD
   patterns) or is unreachable, the **original** request is forwarded verbatim to
   the fallback, preserving client routing options. If the route sets `fallback`,
   only the model id is replaced.
+- "Unreachable" means the connection failed or no answer started within
+  `upstream_header_timeout`. It leads to the fallback only while
+  `fallback_on_connection_error` is `true` (the default); otherwise the client
+  gets a `502`.
+- If the primary's API key cannot be found, the client gets a `502`. There is
+  **no** fallback, so a broken primary key cannot silently bill every request
+  to the fallback.
 - Any other primary error (for example a `400` or `500` that matches no quota
   rule) is returned to the client. It does not trigger a fallback.
 - **Unrouted** models go straight to the fallback.
@@ -158,7 +167,9 @@ The default `listen` address is loopback, which cannot be reached from outside a
 container; set `listen` and `client_token` in that config.
 
 `aiproxy -version` prints the version. Release binaries and `make build` carry
-the real version; a `go install` build prints `aiproxy dev`.
+the real version. A `go install` build prints
+`aiproxy dev (commit none, built unknown)` and is dynamically linked on Linux;
+use `CGO_ENABLED=0 go install …` for a static one.
 
 ## Quick start
 
@@ -173,7 +184,10 @@ reads both API keys from the OpenCode auth file
 (`~/.local/share/opencode/auth.json`). In the editor, set the `[[routes]]` to
 the models you use.
 
-Not using OpenCode? Read the keys from environment variables instead:
+Not using OpenCode? In the config, **replace** the two `[upstreams.*]` tables
+and the example `[[routes]]` with the following (do not append it: TOML rejects
+a table that is defined twice). The keys are then read from environment
+variables:
 
 ```toml
 [upstreams.primary]
@@ -190,6 +204,14 @@ api_key    = "env:FALLBACK_API_KEY"
 [[routes]]
 requested = "vendor/big-model"   # what the client asks for
 primary   = "big-model"          # what the primary calls it
+```
+
+Export both variables before starting `aiproxy`:
+
+```sh
+export PRIMARY_API_KEY=...    # your primary provider's key
+export FALLBACK_API_KEY=...   # your fallback provider's key
+aiproxy
 ```
 
 Check that it is up and that both keys can be found:
@@ -227,12 +249,16 @@ change the OpenRouter provider's base URL — every model option keeps working:
 | `-listen ADDR`  | Override the listen address (`host:port`)                      |
 | `-version`      | Print version and exit                                         |
 
-`-init` refuses to overwrite an existing file unless `-force` is given. The
-file is written with mode `0600`.
+`-init` refuses to overwrite an existing file unless `-force` is given. A new
+file is created with mode `0600`. `-force` keeps the mode of the file it
+overwrites (a `0644` file stays `0644`, see
+[#18](https://github.com/al-maisan/aiproxy/issues/18)), so run
+`chmod 600 <config>` after `-init -force` if the file may hold a key or token.
 
-The process exits with `0` on a clean stop (`SIGINT` or `SIGTERM`; running
-requests get `shutdown_timeout` to finish) and with `1` on any error, such as a
-bad flag or an invalid config. Logs go to stderr.
+On `SIGINT` or `SIGTERM` running requests get `shutdown_timeout` to finish.
+The process exits with `0` if they finish in time, else with `1`
+(`shutdown: context deadline exceeded`). It also exits with `1` on any error,
+such as a bad flag or an invalid config, and for `-h`. Logs go to stderr.
 
 ### Where the config is read from
 
@@ -258,15 +284,16 @@ there is no silent fallback to the other locations.
 | `GET /stats`                                          | Statistics as JSON                                     | yes |
 | `GET /metrics`                                        | Statistics in Prometheus text format                   | yes |
 
-Every response except `/healthz` carries an `X-Request-ID` header. The same id
-is in the log lines of that request. A client may send its own `X-Request-ID`
+Every response from the endpoints above, except `/healthz`, carries an
+`X-Request-ID` header. The same id is in the log lines of that request. (The
+router's own `404` and `405` answers have none, see the next section.) A client may send its own `X-Request-ID`
 (up to 128 characters from `A-Z a-z 0-9 - _ . :`); anything else is replaced by
 a generated id.
 
 ### Errors made by the proxy
 
-Errors from an upstream are passed through. Errors made by `aiproxy` itself
-look like this:
+Errors from an upstream are passed through. Errors made by `aiproxy` itself, on
+the endpoints above, look like this:
 
 ```json
 {"error":{"message":"missing model","type":"aiproxy_error"}}
@@ -274,14 +301,22 @@ look like this:
 
 | Status | Message                                                             | Meaning |
 | ------ | ------------------------------------------------------------------- | ------- |
-| `400`  | `invalid JSON request body`, `unexpected data after JSON request body`, `missing model`, `failed to read request body` | The request body is not one JSON object with a `model` string |
+| `400`  | `invalid JSON request body`, `unexpected data after JSON request body`, `missing model` | The request body is not one JSON object with a `model` string |
+| `400`  | `failed to read request body`                                       | Reading the body from the client failed (for example the upload broke off) |
 | `401`  | `unauthorized`                                                      | `client_token` is set and the bearer token is missing or wrong |
 | `404`  | `models endpoint not configured`                                    | The fallback has an empty `models_url` |
 | `408`  | `request body read timed out`                                       | The body did not arrive within `body_read_timeout` |
 | `413`  | `request body too large`                                            | The body is larger than `max_body_bytes` |
-| `502`  | `primary upstream api key unavailable`, `fallback upstream api key unavailable`, `no API key for models upstream` | A key source could not be resolved (see the log for why) |
+| `500`  | `failed to encode request`, `failed to build models request`        | Internal error while building the upstream request |
+| `502`  | `primary upstream api key unavailable`, `fallback upstream api key unavailable` | A key source could not be resolved. The log says why |
+| `502`  | `no API key for models upstream`                                    | The fallback's key source could not be resolved. Nothing is logged for this one; `/readyz` and its log line show the state |
 | `502`  | `primary upstream request failed`                                   | The primary is unreachable and `fallback_on_connection_error` is `false` |
-| `502`  | `fallback upstream request failed`, `models upstream request failed` | The fallback is unreachable |
+| `502`  | `fallback upstream request failed`, `models upstream request failed` | The fallback is unreachable. The log has the reason for the chat request; nothing is logged for the models request |
+
+Two answers do not have this shape. They come from Go's HTTP router, as plain
+text and without `X-Request-ID`: `404 page not found` for an unknown path (and
+for `/stats` and `/metrics` when `[stats].disabled = true`), and
+`405 Method Not Allowed` for a wrong method.
 
 ## Configuration
 
@@ -421,7 +456,9 @@ A request is attributed to the upstream that served it; a fallback is counted
 under the fallback with a `reason` label (`quota`, `connection_error`,
 `unrouted`). Latency is measured to the end of the response body, so a streamed
 response is timed to completion; a request abandoned by the client is recorded
-as `client_abort` (status 499) rather than an upstream failure. Counters are
+as `client_abort` rather than an upstream failure. Its status is `499` when the
+client left before an upstream answered; when it left while the answer was
+being streamed, the status is the upstream's (for example `200`). Counters are
 in-process and reset on restart.
 
 Labels of `aiproxy_requests_total`:
@@ -431,7 +468,7 @@ Labels of `aiproxy_requests_total`:
 | `upstream` | `primary`, `fallback`, or `none` (no upstream answer reached the client) |
 | `outcome`  | `success`, `upstream_error`, `client_error`, `client_abort`, `unavailable` |
 | `reason`   | `quota`, `connection_error`, `unrouted`, or empty when there was no fallback |
-| `status`   | HTTP status sent to the client |
+| `status`   | HTTP status sent to the client (`499` for a client that left before any upstream answered) |
 
 ## Security
 
@@ -441,23 +478,41 @@ Labels of `aiproxy_requests_total`:
 - API keys are resolved from environment, files, or the OpenCode auth store and
   are never logged. The client's `Authorization` header is never forwarded
   upstream; a request whose upstream key cannot be resolved fails instead.
-- Client token comparison is constant-time; ambient credentials (`Cookie`,
-  `X-Amz-Security-Token`, `X-Forwarded-*`), hop-by-hop headers and headers named
-  in `Connection` are stripped in both directions.
+- Client token comparison is constant-time.
+- Header stripping, exactly:
+  - **Both directions:** hop-by-hop headers (`Connection`, `Keep-Alive`,
+    `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`,
+    `Transfer-Encoding`, `Upgrade`) and headers named in `Connection`.
+  - **Client to upstream only:** `Authorization` (replaced by the upstream's
+    key), `Cookie`, `Cookie2`, `Set-Cookie`, `Forwarded`, `X-Forwarded-For`,
+    `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, and
+    `X-Amz-Security-Token` (**on `main` only, after v0.3.0**: v0.3.0, which is
+    what `go install …@latest` and the release binaries give you today,
+    forwards it).
+  - **Upstream to client only:** `Set-Cookie`.
+  - Set by the proxy itself instead of copied: `Host`, `Content-Length` and
+    `Accept-Encoding` on the request, `Content-Length` on the response.
+  - Everything else passes. That includes other `X-Forwarded-*` request headers
+    such as `X-Forwarded-Port` and `X-Forwarded-Prefix`, and all other upstream
+    response headers.
 - Request bodies are size-limited (and read within `body_read_timeout`) and
   upstream calls are bounded by timeouts.
-- TLS certificates are always verified. The generated config is written `0600`,
-  and the config is only loaded from explicit, XDG, home or `/etc` locations —
-  never the working directory.
+- TLS certificates are always verified. `-init` creates a new config with mode
+  `0600`, but `-init -force` keeps the mode of an existing file
+  ([#18](https://github.com/al-maisan/aiproxy/issues/18)): `chmod 600` it
+  yourself. The config is only loaded from explicit, XDG, home or `/etc`
+  locations — never the working directory.
 - `aiproxy` itself serves plain HTTP. To expose it beyond loopback, put it
   behind something that terminates TLS, so the `client_token` is not sent in
   clear text.
 - `/readyz` only says `api key unavailable`; the reason (which may name a path
   or variable) is written to the log only.
 
-This README describes `main`. The [changelog](CHANGELOG.md) says which release
-first has each behaviour (see its *Unreleased* section). To report a
-vulnerability, follow [SECURITY.md](SECURITY.md).
+This README describes `main`. The latest release is v0.3.0; the two things
+`main` has on top of it (the `X-Amz-Security-Token` strip and the `matched=`
+log field) are marked "after v0.3.0" where they are mentioned. See also the
+[changelog](CHANGELOG.md). To report a vulnerability, follow
+[SECURITY.md](SECURITY.md).
 
 ## Troubleshooting
 
@@ -468,12 +523,14 @@ vulnerability, follow [SECURITY.md](SECURITY.md).
   table. Top-level keys (`listen`, `client_token`, `strip_fields`) must come
   before the first `[table]`.
 - **`/readyz` answers `503`** — an API key cannot be resolved. The log line
-  `upstream key unavailable` names the reason.
+  `upstream key unavailable` names the reason. It is logged once, when the key
+  first fails, not on every `503`; search the log back to that point.
 - **A request went to the fallback and you want to know why** — look for
   `served by fallback` in the log: `reason` is `quota`, `connection_error` or
   `unrouted`. For `quota`, the line `primary quota reached; falling back` has
-  `matched=`, the status or pattern that fired. `log.level = "debug"` adds the
-  start of the primary's error body.
+  the primary's `status`, and (on `main` only, after v0.3.0) `matched=`, the
+  status or pattern that fired. `log.level = "debug"` adds the start of the
+  primary's error body.
 - **A model never uses the primary** — `requested` in its route must equal the
   model id the client sends, character for character.
 
