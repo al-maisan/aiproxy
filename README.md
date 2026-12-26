@@ -388,7 +388,7 @@ fallback.
 
 | Key        | Default      | Description |
 | ---------- | ------------ | ----------- |
-| `statuses` | `[402, 429]` | A primary response with one of these status codes always triggers the fallback |
+| `statuses` | `[402, 429]` | A primary response with one of these status codes always triggers the fallback. Each must be between 100 and 599, else the start fails (`invalid quota status code N`) |
 | `patterns` | see below    | [Go regular expressions](https://pkg.go.dev/regexp/syntax). For any other non-2xx primary response, the fallback is triggered if one of them matches the response body (the first 1 MiB is checked) |
 
 Default patterns (deliberately specific to avoid false positives: broad terms
@@ -479,7 +479,7 @@ Labels of `aiproxy_requests_total`:
   are never logged. The client's `Authorization` header is never forwarded
   upstream; a request whose upstream key cannot be resolved fails instead.
 - Client token comparison is constant-time.
-- Header stripping, exactly:
+- Header handling for chat requests:
   - **Both directions:** hop-by-hop headers (`Connection`, `Keep-Alive`,
     `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`,
     `Transfer-Encoding`, `Upgrade`) and headers named in `Connection`.
@@ -490,11 +490,16 @@ Labels of `aiproxy_requests_total`:
     what `go install …@latest` and the release binaries give you today,
     forwards it).
   - **Upstream to client only:** `Set-Cookie`.
-  - Set by the proxy itself instead of copied: `Host`, `Content-Length` and
-    `Accept-Encoding` on the request, `Content-Length` on the response.
+  - Set by the proxy itself instead of copied: on the request `Host`,
+    `Content-Length`, `Accept-Encoding`, `Content-Type` (`application/json`)
+    and `Accept` (`text/event-stream, application/json`); on the response
+    `Content-Length`, and `Content-Type` (`application/json`) when a primary
+    error is passed through.
   - Everything else passes. That includes other `X-Forwarded-*` request headers
     such as `X-Forwarded-Port` and `X-Forwarded-Prefix`, and all other upstream
     response headers.
+- `GET /v1/models` sends no client headers upstream at all, only the fallback's
+  `Authorization`. Its response headers are filtered like chat responses.
 - Request bodies are size-limited (and read within `body_read_timeout`) and
   upstream calls are bounded by timeouts.
 - TLS certificates are always verified. `-init` creates a new config with mode
